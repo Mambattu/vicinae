@@ -150,7 +150,7 @@ inline QString vicinaeApiBaseUrl() {
 
 inline QString updateFeedUrl() {
   if (const char *url = getenv("VICINAE_UPDATE_FEED_URL")) { return url; }
-  return "https://api.github.com/repos/vicinaehq/vicinae/releases/latest";
+  return "https://api.github.com/repos/Mambattu/vicinae/releases/latest";
 }
 
 inline std::optional<std::string> updateVersionOverride() {
