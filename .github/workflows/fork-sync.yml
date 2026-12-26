@@ -1,0 +1,164 @@
+name: Fork Sync
+
+# Carry main's commits onto each new upstream release tag on sync/<tag> and open a PR into main.
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'Mambattu/vicinae'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: write
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BRANCH: main
+    steps:
+      # Upstream workflows assume vicinaehq runners and secrets; only fork-* may run here.
+      - name: Disable upstream workflows
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows?per_page=100" --paginate \
+            -q '.workflows[] | select(.state == "active") | select(.path | test("^\\.github/workflows/fork-") | not) | .path' |
+          while read -r path; do
+            echo "Disabling $path"
+            gh workflow disable "$(basename "$path")" --repo "$GITHUB_REPOSITORY"
+          done
+
+      # Fork releases are v<upstream>.<n>; upstream's own tags are mirrored in this repo.
+      - name: Resolve tags
+        id: tags
+        run: |
+          set -euo pipefail
+          new="$(gh release view --repo vicinaehq/vicinae --json tagName -q .tagName)"
+          release="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName 2>/dev/null || true)"
+          if [[ -z "$release" ]]; then
+            echo "::error::No published fork release yet; cut the first one by hand."; exit 1
+          fi
+          [[ "$new" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected upstream tag: $new"; exit 1; }
+          [[ "$release" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected fork release tag: $release"; exit 1; }
+          old="${release%.*}"
+          if [[ "$new" == "$old" ]] || gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$new.1" >/dev/null 2>&1; then
+            echo "Up to date with $new."
+            echo "skip=true" >>"$GITHUB_OUTPUT"; exit 0
+          fi
+          if grep -q . <<<"$(gh pr list --repo "$GITHUB_REPOSITORY" --head "sync/$new" --state open --json number -q '.[0].number')"; then
+            echo "Sync PR for $new is open."
+            echo "skip=true" >>"$GITHUB_OUTPUT"; exit 0
+          fi
+          { echo "new=$new"; echo "old=$old"; echo "skip=false"; } >>"$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v6
+        if: steps.tags.outputs.skip == 'false'
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 0
+          filter: blob:none
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Carry commits onto upstream ${{ steps.tags.outputs.new }}
+        id: rebase
+        if: steps.tags.outputs.skip == 'false'
+        env:
+          NEW: ${{ steps.tags.outputs.new }}
+          OLD: ${{ steps.tags.outputs.old }}
+        run: |
+          set -euo pipefail
+          git config user.name "Mambattu"
+          git config user.email "mambattu@protonmail.com"
+          git fetch --no-tags --filter=blob:none https://github.com/vicinaehq/vicinae.git \
+            "refs/tags/$NEW:refs/upstream/$NEW" "refs/tags/$OLD:refs/upstream/$OLD"
+          if ! git merge-base --is-ancestor "refs/upstream/$OLD" HEAD; then
+            echo "::error::$OLD (base of the latest published fork release) is not an ancestor of $BRANCH; publish a release for the current base before syncing to $NEW."
+            exit 1
+          fi
+          # First-parent chain skips the synthetic merge commits' second parents.
+          mapfile -t carry < <(git rev-list --first-parent --no-merges --reverse "refs/upstream/$OLD..HEAD")
+          git log --format='%h %s' --first-parent --no-merges "refs/upstream/$OLD..HEAD" > carry-before.txt
+          # A patch whose Upstream-PR is merged into $NEW is dropped even if review changed it.
+          pick=()
+          : > carry-skipped.txt
+          for c in "${carry[@]}"; do
+            ref="$(git log -1 --format='%(trailers:key=Upstream-PR,valueonly)' "$c" | sed '/^$/d')"
+            if [[ -z "$ref" ]]; then pick+=("$c"); continue; fi
+            [[ "$ref" =~ ^vicinaehq/vicinae#([0-9]+)$ ]] || { echo "::error::$c has a malformed Upstream-PR trailer: $ref"; exit 1; }
+            merge="$(gh pr view "${BASH_REMATCH[1]}" --repo vicinaehq/vicinae --json state,mergeCommit \
+              -q 'if .state == "MERGED" then .mergeCommit.oid else "" end')" ||
+              { echo "::error::Could not look up $ref for $c"; exit 1; }
+            if [[ -n "$merge" ]] && GIT_NO_LAZY_FETCH=1 git cat-file -e "$merge^{commit}" 2>/dev/null; then
+              rc=0; git merge-base --is-ancestor "$merge" "refs/upstream/$NEW" || rc=$?
+              (( rc <= 1 )) || { echo "::error::Could not check $merge against $NEW"; exit 1; }
+              if (( rc == 0 )); then
+                git log -1 --format="%h %s (merged upstream as $ref)" "$c" >> carry-skipped.txt
+                continue
+              fi
+            fi
+            pick+=("$c")
+          done
+          (( ${#pick[@]} )) || { echo "::error::Nothing left to carry onto $NEW"; exit 1; }
+          git checkout -q -B "sync/$NEW" "refs/upstream/$NEW"
+          # Ported patches that upstream has since shipped become empty and are dropped.
+          if ! git cherry-pick --empty=drop "${pick[@]}" > rebase.log 2>&1; then
+            git diff --name-only --diff-filter=U > conflicts.txt || true
+            git cherry-pick --abort
+            echo "conflict=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git log --format='%h %s' "refs/upstream/$NEW..HEAD" > carry-after.txt
+          echo "conflict=false" >>"$GITHUB_OUTPUT"
+
+      - name: Open an issue on conflict
+        if: steps.rebase.outputs.conflict == 'true'
+        env:
+          NEW: ${{ steps.tags.outputs.new }}
+          OLD: ${{ steps.tags.outputs.old }}
+        run: |
+          set -euo pipefail
+          title="Fork sync needs a manual rebase"
+          {
+            echo "Rebasing \`$BRANCH\` from upstream \`$OLD\` onto \`$NEW\` conflicted. Releases are paused at \`$OLD\`."
+            echo; echo "Conflicting files:"; echo '```'; cat conflicts.txt; echo '```'
+            echo; echo "Fork commits being carried:"; echo '```'; cat carry-before.txt; echo '```'
+            echo; echo "If a ported patch has since landed upstream in a changed form, drop it during the rebase."
+          } > body.md
+          number="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number -q '.[0].number')"
+          if [[ -n "$number" ]]; then
+            if grep -qF "onto \`$NEW\`" <<<"$(gh issue view "$number" --repo "$GITHUB_REPOSITORY" --json body,comments -q '[.body, .comments[].body] | join("\n")')"; then
+              exit 1
+            fi
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body-file body.md
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file body.md
+          fi
+          exit 1
+
+      - name: Push sync branch and open a PR
+        if: steps.rebase.outputs.conflict == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          NEW: ${{ steps.tags.outputs.new }}
+        run: |
+          set -euo pipefail
+          git push --force origin "HEAD:refs/heads/sync/$NEW"
+          {
+            echo "Fork commits carried onto upstream \`$NEW\`. Approving this PR lands it on \`$BRANCH\` as a merge commit and tags \`$NEW.1\`, which starts the release."
+            echo; echo '```'; cat carry-after.txt; echo '```'
+            if [[ -s carry-skipped.txt ]]; then
+              echo; echo "Dropped because upstream merged them:"; echo '```'; cat carry-skipped.txt; echo '```'
+            fi
+          } > pr.md
+          gh pr create --repo "$GITHUB_REPOSITORY" --base "$BRANCH" --head "sync/$NEW" \
+            --title "Sync to upstream $NEW" --body-file pr.md
