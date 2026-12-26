@@ -1,0 +1,229 @@
+name: Fork Release
+
+run-name: Fork release ${{ inputs.tag || github.ref_name }}
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to (re)build, e.g. v0.31.2.1
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  # MARK: Prepare
+  prepare:
+    if: github.repository == 'Mambattu/vicinae'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.tag.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
+          filter: blob:none
+
+      # Fork tags are v<upstream>.<n>: built on upstream v<upstream> and released from main.
+      - name: Validate tag against upstream and main
+        id: tag
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.[1-9][0-9]*$ ]] || { echo "::error::Unsupported tag shape: $TAG"; exit 1; }
+          base="${TAG%.*}"
+          git fetch --no-tags --filter=blob:none https://github.com/vicinaehq/vicinae.git "refs/tags/$base:refs/upstream/$base" ||
+            { echo "::error::$base is not an upstream tag"; exit 1; }
+          # Main's synthetic merges make all of upstream main an ancestor; the carried base is on the first-parent chain.
+          grep -qx "$(git rev-parse "refs/upstream/$base^{commit}")" < <(git rev-list --first-parent HEAD) ||
+            { echo "::error::$TAG is not built on upstream $base"; exit 1; }
+          git fetch --no-tags --filter=blob:none origin +refs/heads/main:refs/remotes/origin/main
+          sha="$(git rev-parse HEAD)"
+          grep -qx "$sha" < <(git rev-list --first-parent refs/remotes/origin/main) || { echo "::error::$TAG is not on main's first-parent chain"; exit 1; }
+          {
+            echo "tag=$TAG"
+            echo "sha=$sha"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft >/tmp/draft 2>/dev/null; then
+            [[ "$(cat /tmp/draft)" == "true" ]] || { echo "::error::$TAG is already published"; exit 1; }
+            echo "Reusing existing draft for $TAG."
+            exit 0
+          fi
+          base="${TAG%.*}"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$TAG" \
+            --notes "Fork build of [vicinaehq/vicinae ${base}](https://github.com/vicinaehq/vicinae/releases/tag/${base}) with patches from \`main\`. Report problems at https://github.com/Mambattu/vicinae/issues (not upstream)."
+
+  # MARK: macOS
+  build-mac:
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 150
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ needs.prepare.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Read Qt version
+        run: |
+          set -euo pipefail
+          qt="$(sed -n 's/^QT_VERSION=".*:-\([0-9.]*\)}"$/\1/p' scripts/macos-setup.sh)"
+          [[ -n "$qt" ]] || { echo "::error::QT_VERSION not found in scripts/macos-setup.sh"; exit 1; }
+          echo "QT_VERSION=$qt" >>"$GITHUB_ENV"
+
+      - name: Cache Homebrew downloads
+        uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-${{ runner.os }}-${{ hashFiles('scripts/macos-setup.sh') }}
+          restore-keys: |
+            brew-${{ runner.os }}-
+
+      - name: Cache Qt
+        uses: actions/cache@v5
+        with:
+          path: ~/Qt
+          key: qt-macos-${{ env.QT_VERSION }}-${{ hashFiles('scripts/macos-setup.sh') }}
+
+      - name: Install dependencies
+        run: make mac-deps
+
+      - name: Import Developer ID certificate
+        env:
+          MAC_CERTS: ${{ secrets.MAC_CERTS }}
+          MAC_CERTS_PASSWORD: ${{ secrets.MAC_CERTS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keychain_password="$(openssl rand -base64 32)"
+          echo "::add-mask::$keychain_password"
+          printf '%s' "$MAC_CERTS" | base64 --decode -o "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$keychain_password" "$RUNNER_TEMP/signing.keychain-db"
+          security set-keychain-settings -lut 21600 "$RUNNER_TEMP/signing.keychain-db"
+          security unlock-keychain -p "$keychain_password" "$RUNNER_TEMP/signing.keychain-db"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MAC_CERTS_PASSWORD" -A -t cert -f pkcs12 -k "$RUNNER_TEMP/signing.keychain-db"
+          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$RUNNER_TEMP/signing.keychain-db" >/dev/null
+          security list-keychain -d user -s "$RUNNER_TEMP/signing.keychain-db" login.keychain
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+      - name: Store notarization credentials
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          xcrun notarytool store-credentials vicinae \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD"
+
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLTO=ON \
+            -DVICINAE_PROVENANCE=fork-dmg \
+            -DLOCAL_AI=ON \
+            -DQT_DIR="$HOME/Qt/$QT_VERSION/macos" \
+            -DVICINAE_GIT_TAG="$TAG" \
+            -DVICINAE_GIT_COMMIT_HASH="${SHA:0:9}"
+
+      - name: Build
+        run: cmake --build build --parallel "$(sysctl -n hw.ncpu)"
+
+      - name: Package DMG (sign, notarize, staple)
+        env:
+          VICINAE_CODESIGN_IDENTITY: "Developer ID Application: Mambattu LLC (XTED42S9SG)"
+          VICINAE_NOTARY_PROFILE: vicinae
+        run: make dmg
+
+      - name: Verify DMG
+        run: ./scripts/verify-dmg.sh build/Vicinae.dmg
+
+      # The team also holds an older Developer ID cert under a personal name; never ship that one.
+      - name: Verify the signing identity and version
+        run: |
+          set -euo pipefail
+          want='Authority=Developer ID Application: Mambattu LLC (XTED42S9SG)'
+          for target in build/bin/Vicinae.app build/Vicinae.dmg; do
+            got="$(grep -m1 '^Authority=' <<<"$(codesign -dv --verbose=2 "$target" 2>&1)")"
+            echo "$target: $got"
+            [[ "$got" == "$want" ]] || { echo "::error::$target is signed by '$got'"; exit 1; }
+          done
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/bin/Vicinae.app/Contents/Info.plist)"
+          [[ "$version" == "${TAG#v}" ]] || { echo "::error::CFBundleShortVersionString $version does not match $TAG"; exit 1; }
+
+      - name: Upload DMG to the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft)" == "true" ]] ||
+            { echo "::error::$TAG is no longer a draft"; exit 1; }
+          gh release upload "$TAG" build/Vicinae.dmg --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Delete signing keychain and certificate
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+
+  # MARK: Publish
+  publish:
+    needs: [prepare, build-mac]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Verify draft, tag and assets
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          release="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" | jq -e --arg t "$TAG" 'map(select(.tag_name == $t)) | .[0]')"
+          [[ "$(jq -r .draft <<<"$release")" == "true" ]] || { echo "::error::$TAG is no longer a draft"; exit 1; }
+          commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" -q .sha)"
+          [[ "$commit" == "$SHA" ]] || { echo "::error::$TAG moved from $SHA to $commit"; exit 1; }
+          jq -e '.assets | map(select(.name == "Vicinae.dmg" and .state == "uploaded" and .size > 0)) | length == 1' <<<"$release" >/dev/null ||
+            { echo "::error::Missing asset on $TAG: Vicinae.dmg"; exit 1; }
+
+      - name: Publish release
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+  # MARK: Homebrew
+  homebrew-bump:
+    needs: [prepare, publish]
+    uses: ./.github/workflows/fork-homebrew-bump.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+    secrets: inherit
