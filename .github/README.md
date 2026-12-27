@@ -30,11 +30,13 @@ flowchart LR
   sync -- conflict --> issue[issue, releases paused]
   sync --> pr[PR sync/vX.Y.Z]
   pr -- approve --> land[fork-sync-land: merge to main, tag vX.Y.Z.1]
-  land --> rel[fork-release: build, sign, notarize, publish]
-  rel --> cask[fork-homebrew-bump: update the cask]
+  land --> draft[fork-release: validate the tag, open a draft]
+  draft --> mac[GitLab: build, sign, notarize, upload Vicinae.dmg]
+  mac --> pub[fork-release: publish]
+  pub --> cask[fork-homebrew-bump: update the cask]
 ```
 
-[`fork-sync.yml`](workflows/fork-sync.yml) runs hourly. It cherry-picks `main`'s carried commits onto the new upstream tag (dropping patches upstream has shipped) and opens a sync PR. Approving it lands the PR on `main` as a merge, so `main` only moves forward, and tags `v<upstream>.1`. [`fork-release.yml`](workflows/fork-release.yml) builds that tag on a GitHub macOS runner, publishes `Vicinae.dmg` and bumps the [tap](https://github.com/Mambattu/homebrew-tap). A failed release is retried once, then opens an issue. Upstream's own workflows are disabled in this repo.
+[`fork-sync.yml`](workflows/fork-sync.yml) runs hourly. It cherry-picks `main`'s carried commits onto the new upstream tag (dropping patches upstream has shipped) and opens a sync PR. Approving it lands the PR on `main` as a merge, so `main` only moves forward, and tags `v<upstream>.1`. [`fork-release.yml`](workflows/fork-release.yml) validates that tag and opens a draft release. A self-hosted GitLab pipeline on a macOS VM picks up the draft, builds, signs and notarizes `Vicinae.dmg`, uploads it and dispatches fork-release again with the commit it built; fork-release then publishes the draft and bumps the [tap](https://github.com/Mambattu/homebrew-tap). A failed GitHub run is retried once, then opens an issue. A failed GitLab build leaves a `gitlab-build.txt` asset on the draft and is not retried until that asset is deleted. Upstream's own workflows are disabled in this repo.
 
 Fork tags have four parts, `v<upstream>.<n>`, because the fork also holds upstream's tags. To re-release the same base, tag the new `main` commit with the next `n`.
 
@@ -42,17 +44,14 @@ Fork tags have four parts, `v<upstream>.<n>`, because the fork also holds upstre
 
 | Secret | Used by | What it is |
 |---|---|---|
-| `MAC_CERTS` | fork-release | Base64 `.p12` with the `Developer ID Application: Mambattu LLC (XTED42S9SG)` certificate and its private key |
-| `MAC_CERTS_PASSWORD` | fork-release | Password of that `.p12` |
-| `APPLE_ID` | fork-release | Apple ID that submits for notarization |
-| `APPLE_APP_SPECIFIC_PASSWORD` | fork-release | App-specific password for that Apple ID |
-| `APPLE_TEAM_ID` | fork-release | `XTED42S9SG` |
 | `SYNC_TOKEN` | fork-sync, fork-sync-land | Fine-grained token for Mambattu/vicinae only: Contents, Pull requests and Workflows read and write. Pushes sync branches, `main` and tags; a tag pushed with `GITHUB_TOKEN` would not start the release |
 | `TAP_TOKEN` | fork-homebrew-bump | Fine-grained token for Mambattu/homebrew-tap only: Contents read and write |
 
+The signing certificate, notarization credentials and a token that uploads to drafts and dispatches fork-release (Contents and Actions read and write on Mambattu/vicinae) live in the GitLab project, not here.
+
 ### First release
 
-1. Set the secrets above.
+1. Set the secrets above, and the GitLab pipeline's variables.
 2. Disable every workflow that isn't `fork-*` (`gh workflow disable <name>`) before anything is pushed to `main`; fork-sync keeps them disabled afterwards.
 3. Tag the `main` commit and push the tag with your own credentials: `git tag -a v0.31.2.1 -m v0.31.2.1 origin/main && git push origin v0.31.2.1`.
 
