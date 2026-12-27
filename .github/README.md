@@ -5,7 +5,10 @@ A fork of [vicinaehq/vicinae](https://github.com/vicinaehq/vicinae) that follows
 ## What this fork carries
 
 - **Own release channel.** The in-app updater checks [Mambattu/vicinae releases](https://github.com/Mambattu/vicinae/releases), never upstream's. macOS builds are signed and notarized with the Mambattu LLC Developer ID (team `XTED42S9SG`).
-- **TLS 1.3 on macOS.** The app bundles OpenSSL 3 so Qt can negotiate TLS 1.3, falling back to SecureTransport if it fails to load. It is a fork-only patch for now. Once it is proposed upstream, a commit with an `Upstream-PR:` trailer stops being carried when that PR ships in an upstream release.
+- **TLS 1.3 on macOS.** The app bundles OpenSSL 3 so Qt can negotiate TLS 1.3, falling back to SecureTransport if it fails to load. Proposed upstream as [vicinaehq/vicinae#2399](https://github.com/vicinaehq/vicinae/pull/2399).
+- **macOS build fixes** for Qt 6.12 and Xcode paths with spaces, proposed upstream as [vicinaehq/vicinae#2400](https://github.com/vicinaehq/vicinae/pull/2400).
+
+A carried commit with an `Upstream-PR:` trailer stops being carried once that PR ships in an upstream release.
 - The `fork-*` workflows and this file.
 
 `git log --first-parent --no-merges <upstream tag>..main` lists exactly the carried commits.
