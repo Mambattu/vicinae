@@ -16,7 +16,7 @@ else()
 
 	FetchContent_Declare(numen
 	  GIT_REPOSITORY https://github.com/vicinaehq/numen
-	  GIT_TAG        v0.9.0
+	  GIT_TAG        v0.10.0
 	)
 
 	FetchContent_MakeAvailable(numen)
@@ -1476,7 +1476,6 @@ set(VICINAE_QML_FILES
 	src/ui/qml/views/ThemeListView.qml
 	src/ui/qml/list/ThemeItemDelegate.qml
 	src/ui/qml/views/GenericGridView.qml
-	src/ui/qml/views/GridCell.qml
 	src/ui/qml/views/GridCell.qml
 	src/ui/qml/views/EmptyView.qml
 	src/ui/qml/views/EmojiGridView.qml
